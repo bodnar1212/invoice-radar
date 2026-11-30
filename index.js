@@ -25,7 +25,7 @@ const STEALTH_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, l
 
 // --- Email helpers ---
 
-async function sendEmail(subject, text, attachment) {
+async function sendEmail(subject, text, attachments = []) {
   const sesClient = new SESClient({ region: process.env.AWS_REGION });
   const transporter = nodemailer.createTransport({ streamTransport: true });
 
@@ -35,12 +35,12 @@ async function sendEmail(subject, text, attachment) {
     subject,
     text,
   };
-  if (attachment) {
-    mailOpts.attachments = [{
-      filename: attachment.filename,
-      content: attachment.content,
+  if (attachments.length > 0) {
+    mailOpts.attachments = attachments.map(a => ({
+      filename: a.filename,
+      content: a.content,
       contentType: 'application/pdf',
-    }];
+    }));
   }
 
   const info = await transporter.sendMail(mailOpts);
@@ -49,6 +49,22 @@ async function sendEmail(subject, text, attachment) {
   await sesClient.send(new SendRawEmailCommand({
     RawMessage: { Data: Buffer.concat(chunks) },
   }));
+}
+
+// One email per service with every invoice of the month attached
+// (a mid-month plan change produces more than one).
+async function sendInvoices(service, pdfs) {
+  const many = pdfs.length > 1;
+  await sendEmail(
+    `INVOICE ${service} [${MONTH_LONG}] [${INVOICE_NAME}]`,
+    many
+      ? `Attached: ${pdfs.length} ${service} invoices for ${MONTH_YEAR}.`
+      : `Attached: ${service} invoice for ${MONTH_YEAR}.`,
+    pdfs.map((content, i) => ({
+      filename: `${service}-Invoice-${MONTH_LONG}-${YEAR}${many ? `-${i + 1}` : ''}.pdf`,
+      content,
+    })),
+  );
 }
 
 function downloadFile(url) {
@@ -122,19 +138,27 @@ async function processCursor(session) {
   const { browser, context, page } = session;
 
   try {
-    const pdfPath = await findCursorInvoice(context, page);
-    if (pdfPath) {
-      console.log(`  Downloaded: ${pdfPath}`);
-      await sendEmail(
-        `INVOICE Cursor [${MONTH_LONG}] [${INVOICE_NAME}]`,
-        `Attached: Cursor invoice for ${MONTH_YEAR}.`,
-        { filename: `Cursor-Invoice-${MONTH_LONG}-${YEAR}.pdf`, content: fs.readFileSync(pdfPath) },
-      );
-      console.log('  Email sent!');
-      fs.unlinkSync(pdfPath);
-    } else {
+    const hrefs = await findCursorInvoiceLinks(page);
+    if (hrefs.length === 0) {
       console.log(`  No invoice found for ${MONTH_YEAR} — skipping`);
+      return;
     }
+    console.log(`  Found ${hrefs.length} Stripe invoice link(s)`);
+
+    const pdfs = [];
+    for (const href of hrefs) {
+      const pdfPath = await downloadStripeInvoice(context, href);
+      // All or nothing: a partial set would look complete to the recipient
+      if (!pdfPath) {
+        throw new Error(`could not download invoice ${pdfs.length + 1} of ${hrefs.length} — nothing sent`);
+      }
+      console.log(`  Downloaded: ${pdfPath}`);
+      pdfs.push(fs.readFileSync(pdfPath));
+      fs.unlinkSync(pdfPath);
+    }
+
+    await sendInvoices('Cursor', pdfs);
+    console.log('  Email sent!');
   } catch (err) {
     console.error(`  Error: ${err.message}`);
   } finally {
@@ -142,34 +166,39 @@ async function processCursor(session) {
   }
 }
 
-async function findCursorInvoice(context, page) {
+// Returns the Stripe links of every invoice dated in the current month.
+async function findCursorInvoiceLinks(page) {
   const monthPatterns = [`${MONTH_SHORT} `, `${MONTH_LONG} `, MONTH_YEAR, `${MONTH_SHORT} ${YEAR}`];
+  const linkSelector = 'a[href*="invoice.stripe.com"]';
 
-  // Find Stripe invoice links on the page
-  const links = await page.locator('a[href*="invoice.stripe.com"]').all();
+  const links = await page.locator(linkSelector).all();
+  const hrefs = new Set();
 
   for (const link of links) {
     const href = await link.getAttribute('href');
-    const parentText = await link.evaluate(el => {
+    const rowText = await link.evaluate((el, sel) => {
       let node = el;
       for (let i = 0; i < 5; i++) {
-        if (node.parentElement) node = node.parentElement;
+        const parent = node.parentElement;
+        if (!parent) break;
+        // Stop before an ancestor that also holds other invoices' rows,
+        // otherwise their dates would make this link match too
+        const others = [...parent.querySelectorAll(sel)].some(a => a.href !== el.href);
+        if (others) break;
+        node = parent;
         const text = node.textContent || '';
         if (text.length > 20 && text.length < 500) return text;
       }
       return node.textContent || '';
-    });
+    }, linkSelector);
 
-    const matchesMonth = monthPatterns.some(p => parentText.includes(p));
-    const matchesYear = parentText.includes(String(YEAR));
+    const matchesMonth = monthPatterns.some(p => rowText.includes(p));
+    const matchesYear = rowText.includes(String(YEAR));
 
-    if (matchesMonth && matchesYear) {
-      console.log(`  Found Stripe invoice link`);
-      return await downloadStripeInvoice(context, href);
-    }
+    if (matchesMonth && matchesYear) hrefs.add(href);
   }
 
-  return null;
+  return [...hrefs];
 }
 
 async function downloadStripeInvoice(context, stripeUrl) {
@@ -231,37 +260,38 @@ async function processClaude(session) {
       return;
     }
 
-    // Find invoice matching current month
-    const currentMonthInvoice = invoices.find(inv => {
-      const date = new Date(inv.created_ts * 1000);
-      return date.getMonth() === MONTH && date.getFullYear() === YEAR;
-    });
+    // All invoices of the current month, oldest first
+    const monthInvoices = invoices
+      .filter(inv => {
+        const date = new Date(inv.created_ts * 1000);
+        return date.getMonth() === MONTH && date.getFullYear() === YEAR;
+      })
+      .sort((a, b) => a.created_ts - b.created_ts);
 
-    if (!currentMonthInvoice) {
+    if (monthInvoices.length === 0) {
       console.log(`  No invoice found for ${MONTH_YEAR} — skipping`);
       return;
     }
 
-    if (!currentMonthInvoice.invoice_pdf_url) {
-      console.log('  Invoice found but no PDF URL — skipping');
-      return;
+    const pdfs = [];
+    for (const inv of monthInvoices) {
+      const summary = `${inv.status}, ${inv.total / 100} ${inv.currency.toUpperCase()}`;
+      if (!inv.invoice_pdf_url) {
+        console.log(`  Found invoice: ${summary} — no PDF URL, skipping`);
+        continue;
+      }
+      console.log(`  Found invoice: ${summary}`);
+
+      // Download PDF directly from Stripe
+      const pdfBuffer = await downloadFile(inv.invoice_pdf_url);
+      console.log(`  Downloaded: ${pdfBuffer.length} bytes`);
+      pdfs.push(pdfBuffer);
     }
 
-    console.log(`  Found invoice: ${currentMonthInvoice.status}, ${currentMonthInvoice.total / 100} ${currentMonthInvoice.currency.toUpperCase()}`);
+    if (pdfs.length === 0) return;
 
-    // Download PDF directly from Stripe
-    const pdfBuffer = await downloadFile(currentMonthInvoice.invoice_pdf_url);
-    const filePath = path.join('/tmp', `Claude-Invoice-${MONTH_LONG}-${YEAR}.pdf`);
-    fs.writeFileSync(filePath, pdfBuffer);
-    console.log(`  Downloaded: ${filePath} (${pdfBuffer.length} bytes)`);
-
-    await sendEmail(
-      `INVOICE Claude [${MONTH_LONG}] [${INVOICE_NAME}]`,
-      `Attached: Claude invoice for ${MONTH_YEAR}.`,
-      { filename: `Claude-Invoice-${MONTH_LONG}-${YEAR}.pdf`, content: pdfBuffer },
-    );
+    await sendInvoices('Claude', pdfs);
     console.log('  Email sent!');
-    fs.unlinkSync(filePath);
   } catch (err) {
     console.error(`  Error: ${err.message}`);
   } finally {

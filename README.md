@@ -2,6 +2,8 @@
 
 Dockerized script that downloads current-month invoice PDFs from Cursor and Claude, then emails them via AWS SES.
 
+Each service gets one email. If it issued several invoices in the month (e.g. a mid-month plan change), all of them are attached, oldest first for Claude and in billing-page order for Cursor: `Claude-Invoice-November-2026-1.pdf`, `Claude-Invoice-November-2026-2.pdf`, …
+
 ## Setup
 
 ### 1. Install the cookie extension
